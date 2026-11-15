@@ -199,6 +199,14 @@ static char *camera_fixup_setparams(struct camera_device *device, const char *se
         params.set("num-snaps-per-shutter", 1);
     }
 
+    // Stock apps enable touch AEC; without it metering areas only drive AF.
+    params.set("touch-af-aec", "touch-on");
+    // A fixed 30 fps preview caps the stock AEC at 1/30 s before its table
+    // reaches sensor gain, so stills stay dark; stock apps use a range.
+    const char *fps = params.get(android::CameraParameters::KEY_PREVIEW_FPS_RANGE);
+    if (!video && fps && !strcmp(fps, "30000,30000"))
+        params.set(android::CameraParameters::KEY_PREVIEW_FPS_RANGE, "15000,30000");
+
     android::String8 strParams = params.flatten();
 
     char *ret = strdup(strParams.string());
