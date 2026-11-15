@@ -24,6 +24,7 @@
 #define LOG_NDEBUG 1
 
 #define LOG_TAG "CameraWrapper"
+#include "Camera3Hal1.h"
 #include <log/log.h>
 
 #include <utils/threads.h>
@@ -671,7 +672,7 @@ static void hdr_error(void *user) {
     if (d->notify) d->notify(CAMERA_MSG_ERROR, CAMERA_ERROR_UNKNOWN, 0, d->user);
 }
 
-static int camera_device_open(const hw_module_t *module, const char *name,
+static int camera_device_open_locked(const hw_module_t *module, const char *name,
         hw_device_t **device)
 {
     int rv = 0;
@@ -679,8 +680,6 @@ static int camera_device_open(const hw_module_t *module, const char *name,
     int cameraid;
     wrapper_camera_device_t *camera_device = NULL;
     camera_device_ops_t *camera_ops = NULL;
-
-    android::Mutex::Autolock lock(gCameraWrapperLock);
 
     ALOGV("%s", __FUNCTION__);
 
@@ -795,6 +794,25 @@ fail:
     return rv;
 }
 
+// Camera1 device for the camera3 adapter, with all wrapper fixups applied.
+static int camera_hal1_open(const hw_module_t *module, int id, camera_device_t **out)
+{
+    char name[2] = {static_cast<char>('0' + id), 0};
+    hw_device_t *device = NULL;
+    int rv = camera_device_open_locked(module, name, &device);
+    *out = reinterpret_cast<camera_device_t *>(device);
+    return rv;
+}
+
+static int camera_device_open(const hw_module_t *module, const char *name,
+        hw_device_t **device)
+{
+    android::Mutex::Autolock lock(gCameraWrapperLock);
+    if (name && device && !strcmp(name, "0") && a3cam::hal3Enabled(0))
+        return a3cam::openCamera3(module, 0, camera_hal1_open, device);
+    return camera_device_open_locked(module, name, device);
+}
+
 static int camera_get_number_of_cameras(void)
 {
     ALOGV("%s", __FUNCTION__);
@@ -817,6 +835,10 @@ static int camera_get_camera_info(int camera_id, struct camera_info *info)
     info->orientation = camera_id == 0 ? 90 : 270;
     info->device_version = CAMERA_DEVICE_API_VERSION_1_0;
     info->resource_cost = 100;
+    if (a3cam::hal3Enabled(camera_id)) {
+        info->device_version = CAMERA_DEVICE_API_VERSION_3_4;
+        info->static_camera_characteristics = a3cam::rearStaticInfo();
+    }
     return 0;
 }
 

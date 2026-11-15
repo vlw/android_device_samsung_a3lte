@@ -6,6 +6,7 @@ LOCAL_C_INCLUDES := \
 
 LOCAL_SRC_FILES := \
     CameraWrapper.cpp \
+    Camera3Hal1.cpp \
     StockHdr.cpp \
     StockJpeg.cpp \
     StockExif.cpp
@@ -17,6 +18,7 @@ LOCAL_HEADER_LIBRARIES += \
 LOCAL_STATIC_LIBRARIES := libbase libarect
 LOCAL_SHARED_LIBRARIES := \
     libhardware liblog libcamera_client libutils libcutils libdl libsecjpeginterface libexif \
+    libui libsync libcamera_metadata \
     android.hidl.token@1.0-utils \
     android.hardware.graphics.bufferqueue@1.0 \
     android.hardware.graphics.bufferqueue@2.0
