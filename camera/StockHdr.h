@@ -17,9 +17,12 @@ class StockHdr {
 public:
     using Complete = void (*)(void*, const std::vector<uint8_t>&);
     using Error = void (*)(void*);
-    StockHdr(camera_device_t* vendor, Complete complete, Error error, void* user);
+    // native: the HAL produces its own -2/0/+2 EV series (rear camera);
+    // otherwise the series is requested through QCOM AE bracketing.
+    StockHdr(camera_device_t* vendor, Complete complete, Error error, void* user, bool native = true);
     ~StockHdr();
     bool available() const;
+    bool native() const { return mNative; }
     bool active() const { return mActive.load(); }
     int takePicture();
     bool busy();
@@ -37,6 +40,7 @@ private:
     void captureMessages(bool enabled);
     bool cancelled();
     camera_device_t* mVendor;
+    bool mNative;
     Complete mComplete;
     Error mError;
     void* mUser;

@@ -84,6 +84,7 @@ static void onStill(void *, AImageReader *reader) {
     gStillW = w; gStillH = h; gStillBytes = len;
     if (fmt == AIMAGE_FORMAT_JPEG) {
         gStillJpegOk = len > 1000 && d[0] == 0xFF && d[1] == 0xD8;
+        if (FILE *f = fopen("/data/local/tmp/a3_still.jpg", "wb")) { fwrite(d, 1, len, f); fclose(f); }
     } else {
         int ys; AImage_getPlaneRowStride(img, 0, &ys);
         double sum = 0; int n = 0;
@@ -178,7 +179,8 @@ static int stillTest(ACameraManager *mgr, const char *id, ACameraMetadata *chars
         printf("still %s%s%s %dx%d: %s (got %dx%d, %d bytes, luma %.1f)\n", fmt == AIMAGE_FORMAT_JPEG ? "JPEG" : "YUV",
                flash ? "+flash" : "", hdr ? "+hdr" : "", sz.first, sz.second, ok ? "OK" : "FAIL", gStillW, gStillH, gStillBytes, gStillLuma);
         if (!ok) fails++;
-        // preview must keep running after the capture
+        // preview must keep running after the capture (HDR restarts it)
+        std::this_thread::sleep_for(std::chrono::seconds(1));
         { std::lock_guard<std::mutex> l(gLock); gFrames = 0; }
         std::this_thread::sleep_for(std::chrono::seconds(1));
         { std::lock_guard<std::mutex> l(gLock); printf("  preview after capture: %d frames/s\n", gFrames); if (gFrames < 5) fails++; }

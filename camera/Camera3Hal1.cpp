@@ -65,7 +65,7 @@ const CameraSpec kRear = {
     {{3264, 2448}, {3264, 1836}, {2560, 1920}, {2560, 1440}, {2048, 1536}, {2048, 1152},
      {1920, 1080}, {1600, 1200}, {1280, 960}, {1280, 720}, {640, 480}, {320, 240}}};
 const CameraSpec kFront = {
-    ANDROID_LENS_FACING_FRONT, 270, 2576, 1932, 2.89f, 2.16f, 1.92f, 2.2f, 0.0f, false, false, false, 2,
+    ANDROID_LENS_FACING_FRONT, 270, 2576, 1932, 2.89f, 2.16f, 1.92f, 2.2f, 0.0f, false, false, true, 2,
     {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {720, 720}, {720, 480},
      {640, 480}, {352, 288}, {320, 240}, {176, 144}},
     {{2576, 1932}, {2560, 1920}, {1920, 1920}, {2560, 1440}, {2048, 1536}, {2048, 1152},
@@ -154,7 +154,13 @@ camera_metadata_t *buildStaticInfo(const CameraSpec &S) {
 
     u8(ANDROID_LENS_FACING, {S.facing});
     i32(ANDROID_SENSOR_ORIENTATION, {S.orientation});
-    u8(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, {ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED});
+    // Lineage Camera only offers the stock HDR scene on LEGACY devices, so the
+    // level is selectable; the camera3 implementation is the same either way.
+    char level[PROPERTY_VALUE_MAX];
+    property_get("persist.vendor.camera.hal3.level", level, "limited");
+    u8(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, {!strcmp(level, "legacy")
+        ? (uint8_t)ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+        : (uint8_t)ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED});
     u8(ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
        {ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE});
 

@@ -188,7 +188,9 @@ static char *camera_fixup_setparams(struct camera_device *device, const char *se
         params.set(android::CameraParameters::KEY_SCENE_MODE, "auto");
         params.set(android::CameraParameters::KEY_FLASH_MODE, "off");
         params.set("zsl", "off");
-        params.set("hdr-mode", 1);
+        // Only a native series uses the HAL's HDR shot mode; software
+        // bracketing (front camera) takes ordinary snapshots.
+        params.set("hdr-mode", wrapper->hdr->native() ? 1 : 0);
         params.set("hdr-need-1x", "false");
         params.set("ae-bracket-hdr", "Off");
         params.set("num-snaps-per-shutter", 1);
@@ -529,13 +531,14 @@ static int camera_set_parameters(struct camera_device *device, const char *param
         VENDOR_CALL(device, put_parameters, raw);
         if (preview) VENDOR_CALL(device, stop_preview);
     }
-    int result = changed ? VENDOR_CALL(device, send_command, 1014, hdr ? 1 : 0, 0) : 0;
+    bool nativeHdr = wrapper->hdr && wrapper->hdr->native();
+    int result = changed && nativeHdr ? VENDOR_CALL(device, send_command, 1014, hdr ? 1 : 0, 0) : 0;
     if (!result) result = VENDOR_CALL(device, set_parameters, fixed.get());
     if (!result && preview) result = VENDOR_CALL(device, start_preview);
     if (result && changed) {
         // Restore both the native mode and stream configuration, including a
         // failed preview restart. Commit the public HDR state only on success.
-        VENDOR_CALL(device, send_command, 1014, oldHdr ? 1 : 0, 0);
+        if (nativeHdr) VENDOR_CALL(device, send_command, 1014, oldHdr ? 1 : 0, 0);
         VENDOR_CALL(device, set_parameters, previous.c_str());
         if (preview) VENDOR_CALL(device, start_preview);
     }
@@ -776,9 +779,10 @@ static int camera_device_open_locked(const hw_module_t *module, const char *name
         camera_ops->release = camera_release;
         camera_ops->dump = camera_dump;
 
-        if (cameraid == 0 && property_get_bool("persist.vendor.camera.hdr", true) &&
+        if (property_get_bool("persist.vendor.camera.hdr", true) &&
             property_get_bool("persist.vendor.camera.samsung", true))
-            camera_device->hdr = new StockHdr(camera_device->vendor, hdr_complete, hdr_error, camera_device);
+            camera_device->hdr = new StockHdr(camera_device->vendor, hdr_complete, hdr_error,
+                                              camera_device, cameraid == 0);
         *device = &camera_device->base.common;
         gOpenDevices[cameraid] = camera_device;
     }

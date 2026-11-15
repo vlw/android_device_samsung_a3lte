@@ -39,8 +39,9 @@ int progress(int, int, void*) { return 0; }
 
 }  // namespace
 
-StockHdr::StockHdr(camera_device_t* vendor, Complete complete, Error error, void* user)
+StockHdr::StockHdr(camera_device_t* vendor, Complete complete, Error error, void* user, bool native)
     : mVendor(vendor),
+      mNative(native),
       mComplete(complete),
       mError(error),
       mUser(user),
@@ -202,8 +203,45 @@ void StockHdr::capture(std::string saved) {
         success = !mCancelled;
     }
     captureMessages(true);
-    if (success) success = mVendor->ops->take_picture(mVendor) == 0;
-    if (success) {
+    if (success && !mNative) {
+        // No native series on this sensor and its daemon reports no AE
+        // bracketing: take three NV21 snapshots at -2/0/+2 EV (1/6 EV AEC
+        // steps; vendor parameters bypass the wrapper's EV conversion),
+        // letting AE settle on preview before each one.
+        for (int ev : {-12, 0, 12}) {
+            CameraParameters shot{String8(saved.c_str())};
+            shot.set(CameraParameters::KEY_PICTURE_FORMAT, "nv21");
+            shot.set(CameraParameters::KEY_EXPOSURE_COMPENSATION, ev);
+            shot.set("zsl", "off");
+            if (mVendor->ops->set_parameters(mVendor, shot.flatten().string()) ||
+                (!mVendor->ops->preview_enabled(mVendor) && mVendor->ops->start_preview(mVendor))) {
+                success = false;
+                break;
+            }
+            std::this_thread::sleep_for(700ms);
+            unsigned want;
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                want = mCount + 1;
+            }
+            if (cancelled() || mVendor->ops->take_picture(mVendor)) { success = false; break; }
+            std::unique_lock<std::mutex> lock(mMutex);
+            if (!mCondition.wait_for(lock, 8s, [&] { return mCount >= want || mCancelled || mFailed; }) ||
+                mCancelled || mFailed) {
+                success = false;
+                break;
+            }
+        }
+        mVendor->ops->set_parameters(mVendor, saved.c_str());
+        if (success) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            success = mCount == 3;
+            if (success) {
+                for (int i = 0; i < 3; ++i) frames[i].swap(mFrames[i]);
+                aeDebug.swap(mAeDebug);
+            }
+        }
+    } else if (success && mVendor->ops->take_picture(mVendor) == 0) {
         std::unique_lock<std::mutex> lock(mMutex);
         bool ready =
             mCondition.wait_for(lock, 15s, [this] { return !mWaiting || mCancelled || mFailed; });
@@ -268,7 +306,7 @@ bool StockHdr::fuse(const std::vector<uint8_t> (&frames)[3], int quality,
         rc = reinterpret_cast<Run>(dlsym(mLibrary, "SS_Run"))(handle, 0, inputs, 3, &out, info,
                                                               progress, this);
     if (handle) reinterpret_cast<Release>(dlsym(mLibrary, "SS_Release"))(handle);
-    ALOGI("Stock SuperShot HDR: %dx%d, 3 native NV21 exposures, result=%d", out.width, out.height,
+    ALOGI("Stock SuperShot HDR: %dx%d, 3 %s NV21 exposures, result=%d", out.width, out.height, mNative ? "native" : "bracketed",
           rc);
     return rc == 0 && mEncoder.encode(out.data, out.width, out.height, quality, result);
 }
