@@ -346,7 +346,9 @@
     {
       "file": "vendor/samsung/a3lte/proprietary/vendor/lib/libaec_algo_rear.so",
       "stock_path": "/system/lib/libaec_algo_rear.so",
-      "sha256": "9b9890c90f5e9aee2775477fab3ed8f02d1fc9961120764167e99c49c34c9f8c"
+      "sha256": "9b9890c90f5e9aee2775477fab3ed8f02d1fc9961120764167e99c49c34c9f8c",
+      "installed_sha256": "971b7de13136cf44378d7ef86948f671935946273103efc215279be5e81c7b89",
+      "fixup": "camera/fix_aec_touch.py: return touch luma when face AE is idle and release the ROI on disable; one vmov and one branch changed"
     },
     {
       "file": "vendor/samsung/a3lte/proprietary/vendor/lib/libchromatix_imx219_panorama.so",

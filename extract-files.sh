@@ -74,6 +74,12 @@ if [ -f "$CAMERA_INTERFACE" ]; then
     python3 "$MY_DIR/camera/fix_preview_alignment.py" "$CAMERA_INTERFACE"
 fi
 
+# The rear AEC drops the touched-region luma while face AE is idle.
+AEC_REAR="$LINEAGE_ROOT/vendor/$VENDOR/$DEVICE/proprietary/vendor/lib/libaec_algo_rear.so"
+if [ -f "$AEC_REAR" ]; then
+    python3 "$MY_DIR/camera/fix_aec_touch.py" "$AEC_REAR"
+fi
+
 # Samsung CSC features (feature.xml/others.xml) live in the vendor image, not
 # /system/csc. The replacement path has the same length, keeping offsets intact.
 SEC_NATIVE_FEATURE="$LINEAGE_ROOT/vendor/$VENDOR/$DEVICE/proprietary/vendor/lib/libsecnativefeature.so"

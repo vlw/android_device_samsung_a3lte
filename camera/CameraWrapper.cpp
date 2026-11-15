@@ -199,8 +199,11 @@ static char *camera_fixup_setparams(struct camera_device *device, const char *se
         params.set("num-snaps-per-shutter", 1);
     }
 
-    // Stock apps enable touch AEC; without it metering areas only drive AF.
-    params.set("touch-af-aec", "touch-on");
+    // The HAL turns a full-frame metering area into a touch point at the
+    // frame centre; send no area so AE keeps its metering mode until a tap.
+    const char *meter = params.get(android::CameraParameters::KEY_METERING_AREAS);
+    if (meter && !strcmp(meter, "(-1000,-1000,1000,1000,1)"))
+        params.set(android::CameraParameters::KEY_METERING_AREAS, "(0,0,0,0,0)");
     // A fixed 30 fps preview caps the stock AEC at 1/30 s before its table
     // reaches sensor gain, so stills stay dark; stock apps use a range.
     const char *fps = params.get(android::CameraParameters::KEY_PREVIEW_FPS_RANGE);
