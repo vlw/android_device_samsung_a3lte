@@ -18,7 +18,7 @@ LOCAL_HEADER_LIBRARIES += \
 LOCAL_STATIC_LIBRARIES := libbase libarect
 LOCAL_SHARED_LIBRARIES := \
     libhardware liblog libcamera_client libutils libcutils libdl libsecjpeginterface libexif \
-    libui libsync libcamera_metadata \
+    libui libsync libcamera_metadata libjpeg \
     android.hidl.token@1.0-utils \
     android.hardware.graphics.bufferqueue@1.0 \
     android.hardware.graphics.bufferqueue@2.0

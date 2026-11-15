@@ -53,6 +53,16 @@ static void onResult(void *, ACameraCaptureSession *, ACaptureRequest *, const A
     if (ACameraMetadata_getConstEntry(md, ACAMERA_CONTROL_AWB_STATE, &e) == ACAMERA_OK) gAwbState = e.data.u8[0];
 }
 
+static std::atomic<int> gFaceResults{0}, gFacesSeen{0}, gMaxFaces{0};
+static void onFaceResult(void *, ACameraCaptureSession *, ACaptureRequest *, const ACameraMetadata *md) {
+    ACameraMetadata_const_entry e;
+    if (ACameraMetadata_getConstEntry(md, ACAMERA_STATISTICS_FACE_RECTANGLES, &e) == ACAMERA_OK) {
+        gFaceResults++;
+        int n = e.count / 4;
+        if (n > 0) gFacesSeen++;
+        if (n > gMaxFaces) gMaxFaces = n;
+    }
+}
 static void noopDev(void *, ACameraDevice *) {}
 static void errDev(void *, ACameraDevice *, int e) { printf("device error %d\n", e); }
 static void noopSess(void *, ACameraCaptureSession *) {}
@@ -128,7 +138,7 @@ static ACaptureRequest *makeRequest(ACameraDevice *dev, ACameraDevice_request_te
     return r;
 }
 
-static int stillTest(ACameraManager *mgr, const char *id, ACameraMetadata *chars, bool flash) {
+static int stillTest(ACameraManager *mgr, const char *id, ACameraMetadata *chars, bool flash, bool hdr = false) {
     int fails = 0;
     for (int32_t fmt : {AIMAGE_FORMAT_JPEG, AIMAGE_FORMAT_YUV_420_888}) {
         auto sz = largest(chars, fmt);
@@ -139,6 +149,13 @@ static int stillTest(ACameraManager *mgr, const char *id, ACameraMetadata *chars
         if (openSession(mgr, id, {pw, sw}, s)) { printf("still: session failed\n"); return 1; }
         ACaptureRequest *prev = makeRequest(s.dev, TEMPLATE_PREVIEW, {pw});
         if (flash) { uint8_t m = ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH; ACaptureRequest_setEntry_u8(prev, ACAMERA_CONTROL_AE_MODE, 1, &m); }
+        auto setHdr = [&](ACaptureRequest *q) {
+            if (!hdr) return;
+            uint8_t cm = ACAMERA_CONTROL_MODE_USE_SCENE_MODE, sm = ACAMERA_CONTROL_SCENE_MODE_HDR;
+            ACaptureRequest_setEntry_u8(q, ACAMERA_CONTROL_MODE, 1, &cm);
+            ACaptureRequest_setEntry_u8(q, ACAMERA_CONTROL_SCENE_MODE, 1, &sm);
+        };
+        setHdr(prev);
         ACameraCaptureSession_setRepeatingRequest(s.sess, nullptr, 1, &prev, nullptr);
         std::this_thread::sleep_for(std::chrono::seconds(3));
         if (flash) {
@@ -151,14 +168,15 @@ static int stillTest(ACameraManager *mgr, const char *id, ACameraMetadata *chars
         }
         ACaptureRequest *cap = makeRequest(s.dev, TEMPLATE_STILL_CAPTURE, {sw});
         if (flash) { uint8_t m = ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH; ACaptureRequest_setEntry_u8(cap, ACAMERA_CONTROL_AE_MODE, 1, &m); }
+        setHdr(cap);
         int before = gStillCount;
         gStillJpegOk = false; gStillLuma = -1;
         ACameraCaptureSession_capture(s.sess, nullptr, 1, &cap, nullptr);
-        for (int i = 0; i < 80 && gStillCount == before; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        for (int i = 0; i < 150 && gStillCount == before; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         bool ok = gStillCount > before && gStillW == sz.first && gStillH == sz.second &&
                   (fmt == AIMAGE_FORMAT_JPEG ? gStillJpegOk : gStillLuma > 5);
-        printf("still %s%s %dx%d: %s (got %dx%d, %d bytes, luma %.1f)\n", fmt == AIMAGE_FORMAT_JPEG ? "JPEG" : "YUV",
-               flash ? "+flash" : "", sz.first, sz.second, ok ? "OK" : "FAIL", gStillW, gStillH, gStillBytes, gStillLuma);
+        printf("still %s%s%s %dx%d: %s (got %dx%d, %d bytes, luma %.1f)\n", fmt == AIMAGE_FORMAT_JPEG ? "JPEG" : "YUV",
+               flash ? "+flash" : "", hdr ? "+hdr" : "", sz.first, sz.second, ok ? "OK" : "FAIL", gStillW, gStillH, gStillBytes, gStillLuma);
         if (!ok) fails++;
         // preview must keep running after the capture
         { std::lock_guard<std::mutex> l(gLock); gFrames = 0; }
@@ -192,6 +210,29 @@ static int fpsTest(ACameraManager *mgr, const char *id) {
     ACameraDevice_close(s.dev);
     AImageReader_delete(r); AImageReader_delete(pr);
     return frames / 10.0 < 20;
+}
+
+static int facesTest(ACameraManager *mgr, const char *id) {
+    AImageReader *r;
+    ANativeWindow *w = makeReader(640, 480, AIMAGE_FORMAT_YUV_420_888, 8, onImage, &r);
+    Session s;
+    if (openSession(mgr, id, {w}, s)) { printf("faces: session failed\n"); return 1; }
+    ACaptureRequest *req = makeRequest(s.dev, TEMPLATE_PREVIEW, {w});
+    uint8_t m = ACAMERA_STATISTICS_FACE_DETECT_MODE_SIMPLE;
+    ACaptureRequest_setEntry_u8(req, ACAMERA_STATISTICS_FACE_DETECT_MODE, 1, &m);
+    ACameraCaptureSession_captureCallbacks cb{};
+    cb.onCaptureCompleted = onFaceResult;
+    { std::lock_guard<std::mutex> l(gLock); gFrames = 0; }
+    ACameraCaptureSession_setRepeatingRequest(s.sess, &cb, 1, &req, nullptr);
+    std::this_thread::sleep_for(std::chrono::seconds(6));
+    int frames; { std::lock_guard<std::mutex> l(gLock); frames = gFrames; }
+    printf("faces: %d frames, %d results with face keys, %d with faces, max %d\n", frames, (int)gFaceResults,
+           (int)gFacesSeen, (int)gMaxFaces);
+    ACameraCaptureSession_close(s.sess);
+    ACameraDevice_close(s.dev);
+    AImageReader_delete(r);
+    // Without a face in view the face keys stay empty; only streaming is checked.
+    return frames < 30;
 }
 
 static int reopenTest(ACameraManager *mgr, const char *id) {
@@ -228,7 +269,9 @@ int main(int argc, char **argv) {
     const char *mode = argc > 2 ? argv[2] : "controls";
     if (strcmp(mode, "controls")) {
         int fails = 0;
-        if (!strcmp(mode, "still")) fails = stillTest(mgr, id, chars, argc > 3 && !strcmp(argv[3], "flash"));
+        if (!strcmp(mode, "still")) fails = stillTest(mgr, id, chars, argc > 3 && !strcmp(argv[3], "flash"),
+                                                      argc > 3 && !strcmp(argv[3], "hdr"));
+        else if (!strcmp(mode, "faces")) fails = facesTest(mgr, id);
         else if (!strcmp(mode, "fps")) fails = fpsTest(mgr, id);
         else if (!strcmp(mode, "reopen")) fails = reopenTest(mgr, id);
         printf("%s: %s\n", mode, fails ? "FAIL" : "PASS");

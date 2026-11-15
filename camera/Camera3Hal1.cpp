@@ -19,6 +19,12 @@
 #include <ui/GraphicBufferMapper.h>
 #include <utils/Timers.h>
 
+#include <csetjmp>
+#include <cstdio>
+extern "C" {
+#include <jpeglib.h>
+}
+
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -48,17 +54,18 @@ struct CameraSpec {
     int32_t activeW, activeH;
     float physW, physH;  // mm, 1.12 um pixels
     float focal, aperture, minFocus;
-    bool af, flash;
+    bool af, flash, hdr;
+    int32_t maxFaces;
     Sizes preview, picture;
 };
 const CameraSpec kRear = {
-    ANDROID_LENS_FACING_BACK, 90, 3264, 2448, 3.68f, 2.76f, 3.30f, 2.4f, 10.0f, true, true,
+    ANDROID_LENS_FACING_BACK, 90, 3264, 2448, 3.68f, 2.76f, 3.30f, 2.4f, 10.0f, true, true, true, 2,
     {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {960, 540}, {800, 480},
      {720, 540}, {720, 480}, {640, 480}, {352, 288}, {320, 240}, {176, 144}},
     {{3264, 2448}, {3264, 1836}, {2560, 1920}, {2560, 1440}, {2048, 1536}, {2048, 1152},
      {1920, 1080}, {1600, 1200}, {1280, 960}, {1280, 720}, {640, 480}, {320, 240}}};
 const CameraSpec kFront = {
-    ANDROID_LENS_FACING_FRONT, 270, 2576, 1932, 2.89f, 2.16f, 1.92f, 2.2f, 0.0f, false, false,
+    ANDROID_LENS_FACING_FRONT, 270, 2576, 1932, 2.89f, 2.16f, 1.92f, 2.2f, 0.0f, false, false, false, 2,
     {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {720, 720}, {720, 480},
      {640, 480}, {352, 288}, {320, 240}, {176, 144}},
     {{2576, 1932}, {2560, 1920}, {1920, 1920}, {2560, 1440}, {2048, 1536}, {2048, 1152},
@@ -116,7 +123,10 @@ const NameMap kScenes[] = {
     {ANDROID_CONTROL_SCENE_MODE_FIREWORKS, CameraParameters::SCENE_MODE_FIREWORKS},
     {ANDROID_CONTROL_SCENE_MODE_SPORTS, CameraParameters::SCENE_MODE_SPORTS},
     {ANDROID_CONTROL_SCENE_MODE_PARTY, CameraParameters::SCENE_MODE_PARTY},
-    {ANDROID_CONTROL_SCENE_MODE_CANDLELIGHT, CameraParameters::SCENE_MODE_CANDLELIGHT}};
+    {ANDROID_CONTROL_SCENE_MODE_CANDLELIGHT, CameraParameters::SCENE_MODE_CANDLELIGHT},
+    {ANDROID_CONTROL_SCENE_MODE_HDR, "hdr"},  // stock SuperShot HDR in the wrapper
+    // HAL1 face detection already drives face AE; required with face detection.
+    {ANDROID_CONTROL_SCENE_MODE_FACE_PRIORITY, CameraParameters::SCENE_MODE_AUTO}};
 const NameMap kAntibanding[] = {
     {ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF, CameraParameters::ANTIBANDING_OFF},
     {ANDROID_CONTROL_AE_ANTIBANDING_MODE_50HZ, CameraParameters::ANTIBANDING_50HZ},
@@ -200,9 +210,11 @@ camera_metadata_t *buildStaticInfo(const CameraSpec &S) {
     u8(ANDROID_CONTROL_AWB_AVAILABLE_MODES, values(kAwbModes));
     u8(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, {ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE});
     u8(ANDROID_CONTROL_AVAILABLE_EFFECTS, values(kEffects));
-    u8(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, values(kScenes));
+    std::vector<uint8_t> scenes = values(kScenes);
+    if (!S.hdr) scenes.erase(std::remove(scenes.begin(), scenes.end(), (uint8_t)ANDROID_CONTROL_SCENE_MODE_HDR), scenes.end());
+    u8(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, scenes);
     std::vector<uint8_t> overrides;
-    for (size_t i = 0; i < std::size(kScenes); i++)
+    for (size_t i = 0; i < scenes.size(); i++)
         overrides.insert(overrides.end(), {ANDROID_CONTROL_AE_MODE_ON, ANDROID_CONTROL_AWB_MODE_AUTO,
                                            S.af ? (uint8_t)ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
                                                 : (uint8_t)ANDROID_CONTROL_AF_MODE_OFF});
@@ -224,8 +236,9 @@ camera_metadata_t *buildStaticInfo(const CameraSpec &S) {
     i32(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, {0, 0, 176, 144, 320, 240, 512, 288, 512, 384});
     i32(ANDROID_JPEG_MAX_SIZE, {kJpegMax});
 
-    u8(ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES, {ANDROID_STATISTICS_FACE_DETECT_MODE_OFF});
-    i32(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT, {0});
+    u8(ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES,
+       {ANDROID_STATISTICS_FACE_DETECT_MODE_OFF, ANDROID_STATISTICS_FACE_DETECT_MODE_SIMPLE});
+    i32(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT, {S.maxFaces});
     u8(ANDROID_STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES, {ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE_OFF});
     u8(ANDROID_STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES, {ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF});
     u8(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, {ANDROID_NOISE_REDUCTION_MODE_FAST});
@@ -257,7 +270,8 @@ camera_metadata_t *buildStaticInfo(const CameraSpec &S) {
     std::vector<int32_t> resultKeys = requestKeys;
     resultKeys.insert(resultKeys.end(), {ANDROID_CONTROL_AE_STATE, ANDROID_CONTROL_AF_STATE,
         ANDROID_CONTROL_AWB_STATE, ANDROID_FLASH_STATE, ANDROID_LENS_STATE, ANDROID_SENSOR_TIMESTAMP,
-        ANDROID_REQUEST_PIPELINE_DEPTH, ANDROID_STATISTICS_SCENE_FLICKER});
+        ANDROID_REQUEST_PIPELINE_DEPTH, ANDROID_STATISTICS_SCENE_FLICKER,
+        ANDROID_STATISTICS_FACE_RECTANGLES, ANDROID_STATISTICS_FACE_SCORES});
     i32(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, resultKeys);
     i32(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, {
         ANDROID_LENS_FACING, ANDROID_SENSOR_ORIENTATION, ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL,
@@ -323,6 +337,7 @@ struct Request {
     std::vector<camera3_stream_buffer_t> previewBuffers;  // filled from preview frames
     std::vector<camera3_stream_buffer_t> blobBuffers;     // filled from take_picture
     bool yuvStill = false;                                // blobBuffers hold a full-size YUV
+    bool hdrJpeg = false;                                 // HDR delivers JPEG even for YUV stills
     bool shutterSent = false;
     bool resultSent = false;
     int64_t timestamp = 0;
@@ -357,6 +372,10 @@ struct Device {
     uint8_t aeState = ANDROID_CONTROL_AE_STATE_INACTIVE;
     int precaptureFrames = 0;
     bool awbLocked = false;
+    bool faceDetect = false;                          // HAL1 face detection running
+    std::vector<int32_t> faceRects;                   // active array coordinates
+    std::vector<uint8_t> faceScores;
+    void onFaces(const camera_frame_metadata_t *md);
 
     Device();
     ~Device();
@@ -453,12 +472,54 @@ void copyYcbcr(const android_ycbcr &s, int sw, int sh, const android_ycbcr &d, i
     }
 }
 
+// Decode a JPEG (e.g. the stock HDR result) into a YCbCr 4:2:0 buffer.
+struct JpegError { jpeg_error_mgr mgr; jmp_buf jump; };
+
+bool decodeJpeg(const uint8_t *data, size_t size, const android_ycbcr &d, int w, int h) {
+    jpeg_decompress_struct cinfo;
+    JpegError err;
+    cinfo.err = jpeg_std_error(&err.mgr);
+    err.mgr.error_exit = [](j_common_ptr c) {
+        (*c->err->output_message)(c);
+        longjmp(reinterpret_cast<JpegError *>(c->err)->jump, 1);
+    };
+    if (setjmp(err.jump)) { jpeg_destroy_decompress(&cinfo); return false; }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, const_cast<uint8_t *>(data), size);
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.out_color_space = JCS_YCbCr;
+    jpeg_start_decompress(&cinfo);
+    if ((int)cinfo.output_width != w || (int)cinfo.output_height != h) {
+        ALOGE("HDR JPEG %ux%u for %dx%d", cinfo.output_width, cinfo.output_height, w, h);
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    std::vector<uint8_t> row(w * 3);
+    for (int r = 0; r < h; r++) {
+        uint8_t *line = row.data();
+        jpeg_read_scanlines(&cinfo, &line, 1);
+        uint8_t *dy = (uint8_t *)d.y + r * d.ystride;
+        for (int x = 0; x < w; x++) dy[x] = line[x * 3];
+        if (!(r & 1)) {
+            uint8_t *db = (uint8_t *)d.cb + (r / 2) * d.cstride, *dc = (uint8_t *)d.cr + (r / 2) * d.cstride;
+            for (int x = 0; x < w / 2; x++) {
+                db[x * d.chroma_step] = line[x * 6 + 1];
+                dc[x * d.chroma_step] = line[x * 6 + 2];
+            }
+        }
+    }
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    return true;
+}
+
 // --- HAL1 callbacks ---------------------------------------------------------
 
 void hal1Notify(int32_t msg, int32_t ext1, int32_t ext2, void *user) {
     static_cast<Device *>(user)->onNotify(msg, ext1, ext2);
 }
-void hal1Data(int32_t msg, const camera_memory_t *mem, unsigned int, camera_frame_metadata_t *, void *user) {
+void hal1Data(int32_t msg, const camera_memory_t *mem, unsigned int, camera_frame_metadata_t *md, void *user) {
+    if ((msg & CAMERA_MSG_PREVIEW_METADATA) && md) { static_cast<Device *>(user)->onFaces(md); return; }
     if (msg == CAMERA_MSG_COMPRESSED_IMAGE || msg == CAMERA_MSG_RAW_IMAGE) {
         static_cast<Device *>(user)->onJpeg(mem, msg);
     }
@@ -859,6 +920,22 @@ void Device::applySettings(const CameraMetadata &s, bool *wantPicture) {
         if (rc) ALOGW("set_parameters failed %d", rc); else params = p;
     }
 
+    bool wantFaces = u8(ANDROID_STATISTICS_FACE_DETECT_MODE, ANDROID_STATISTICS_FACE_DETECT_MODE_OFF) !=
+                     ANDROID_STATISTICS_FACE_DETECT_MODE_OFF;
+    if (wantFaces != faceDetect) {
+        if (wantFaces) {
+            hal1->ops->enable_msg_type(hal1, CAMERA_MSG_PREVIEW_METADATA);
+            faceDetect = hal1->ops->send_command(hal1, CAMERA_CMD_START_FACE_DETECTION,
+                                                 CAMERA_FACE_DETECTION_HW, 0) == 0;
+        } else {
+            hal1->ops->send_command(hal1, CAMERA_CMD_STOP_FACE_DETECTION, 0, 0);
+            hal1->ops->disable_msg_type(hal1, CAMERA_MSG_PREVIEW_METADATA);
+            faceDetect = false;
+            std::lock_guard<std::mutex> l(lock);
+            faceRects.clear(); faceScores.clear();
+        }
+    }
+
     // Triggers. State changes before the HAL1 call so a fast focus callback
     // cannot be overwritten.
     uint8_t afTrigger = spec->af ? u8(ANDROID_CONTROL_AF_TRIGGER, ANDROID_CONTROL_AF_TRIGGER_IDLE)
@@ -919,6 +996,8 @@ void Device::takePicture() {
         if (!capturing.empty()) {
             auto &r = capturing.front();
             yuv = r->yuvStill;
+            const char *scene = params.get(CameraParameters::KEY_SCENE_MODE);
+            r->hdrJpeg = scene && !strcmp(scene, "hdr");
             if (!r->blobBuffers.empty()) { w = r->blobBuffers[0].stream->width; h = r->blobBuffers[0].stream->height; }
             if (!yuv) for (auto &b : r->blobBuffers) if (isBlob(b.stream)) { w = pictureW; h = pictureH; }
         }
@@ -989,6 +1068,14 @@ void Device::sendResult(Request &r, std::vector<camera3_stream_buffer_t> &bufs, 
         meta.update(ANDROID_FLASH_STATE, &flashState, 1);
         meta.update(ANDROID_REQUEST_PIPELINE_DEPTH, &depth, 1);
         meta.update(ANDROID_STATISTICS_SCENE_FLICKER, &flicker, 1);
+        auto fd = r.settings.find(ANDROID_STATISTICS_FACE_DETECT_MODE);
+        if (fd.count && fd.data.u8[0] != ANDROID_STATISTICS_FACE_DETECT_MODE_OFF) {
+            // Publish the keys even without faces; a null data pointer is rejected.
+            static const int32_t noRect = 0;
+            static const uint8_t noScore = 0;
+            meta.update(ANDROID_STATISTICS_FACE_RECTANGLES, faceRects.empty() ? &noRect : faceRects.data(), faceRects.size());
+            meta.update(ANDROID_STATISTICS_FACE_SCORES, faceScores.empty() ? &noScore : faceScores.data(), faceScores.size());
+        }
         res.result = meta.getAndLock();
         res.partial_result = 1;
         r.resultSent = true;
@@ -1053,7 +1140,8 @@ void Device::onJpeg(const camera_memory_t *mem, int32_t msg) {
     if (capturing.empty()) return;
     // An NV21 snapshot arrives as both RAW_IMAGE and COMPRESSED_IMAGE; take
     // RAW for YUV stills and COMPRESSED for JPEG so each capture fills once.
-    if (msg != (capturing.front()->yuvStill ? CAMERA_MSG_RAW_IMAGE : CAMERA_MSG_COMPRESSED_IMAGE)) return;
+    const auto &front = capturing.front();
+    if (msg != (front->yuvStill && !front->hdrJpeg ? CAMERA_MSG_RAW_IMAGE : CAMERA_MSG_COMPRESSED_IMAGE)) return;
     pictureInFlight = false;
     auto r = capturing.front();
     capturing.pop_front();
@@ -1078,6 +1166,15 @@ void Device::onJpeg(const camera_memory_t *mem, int32_t msg) {
                 }
             }
             android_ycbcr src{}, dst{};
+            if (r->hdrJpeg) {
+                if (mem && mem->data &&
+                    mapper.lockYCbCr(*b.buffer, GRALLOC_USAGE_SW_WRITE_OFTEN, android::Rect(w, h), &dst) == android::OK) {
+                    if (decodeJpeg((const uint8_t *)mem->data, mem->size, dst, w, h))
+                        b.status = CAMERA3_BUFFER_STATUS_OK;
+                    mapper.unlock(*b.buffer);
+                }
+                continue;
+            }
             if (mem && mem->data && mem->size >= (size_t)stride * scan * 3 / 2) {
                 src.y = mem->data;
                 src.cr = (uint8_t *)mem->data + (size_t)stride * scan;
@@ -1150,6 +1247,20 @@ void Device::onNotify(int32_t msg, int32_t ext1, int32_t) {
         m.type = CAMERA3_MSG_ERROR;
         m.message.error.error_code = CAMERA3_MSG_ERROR_DEVICE;
         cb->notify(cb, &m);
+    }
+}
+
+// HAL1 faces use [-1000, 1000] over the full field of view.
+void Device::onFaces(const camera_frame_metadata_t *md) {
+    std::lock_guard<std::mutex> l(lock);
+    faceRects.clear();
+    faceScores.clear();
+    for (int i = 0; i < md->number_of_faces && i < spec->maxFaces; i++) {
+        const camera_face_t &f = md->faces[i];
+        auto x = [&](int v) { return std::clamp((v + 1000) * spec->activeW / 2000, 0, spec->activeW - 1); };
+        auto y = [&](int v) { return std::clamp((v + 1000) * spec->activeH / 2000, 0, spec->activeH - 1); };
+        faceRects.insert(faceRects.end(), {x(f.rect[0]), y(f.rect[1]), x(f.rect[2]), y(f.rect[3])});
+        faceScores.push_back((uint8_t)std::clamp(f.score, 1, 100));
     }
 }
 
