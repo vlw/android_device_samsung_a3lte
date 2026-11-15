@@ -850,6 +850,7 @@ void Device::applySettings(const CameraMetadata &s, bool *wantPicture) {
 }
 
 int Device::process(camera3_capture_request_t *req) {
+    if (req && req->frame_number < 3) ALOGI("DBG process %u bufs %u settings %p", req->frame_number, req->num_output_buffers, req->settings);
     if (!req || !req->num_output_buffers) return -EINVAL;
     std::unique_lock<std::mutex> h(halLock);
     if (req->settings) last = req->settings;

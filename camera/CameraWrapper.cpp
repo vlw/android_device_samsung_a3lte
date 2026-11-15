@@ -25,6 +25,7 @@
 
 #define LOG_TAG "CameraWrapper"
 #include "Camera3Hal1.h"
+#include <cmath>
 #include <log/log.h>
 
 #include <utils/threads.h>
@@ -210,6 +211,13 @@ static char *camera_fixup_setparams(struct camera_device *device, const char *se
     const char *fps = params.get(android::CameraParameters::KEY_PREVIEW_FPS_RANGE);
     if (!video && fps && !strcmp(fps, "30000,30000"))
         params.set(android::CameraParameters::KEY_PREVIEW_FPS_RANGE, "15000,30000");
+
+    // The stock HAL advertises exposure compensation in 0.1 EV steps (+-20)
+    // but passes the index unchanged to the rear AEC, which expects 1/6 EV
+    // steps within +-12 and silently drops anything outside. Convert.
+    const char *ev = params.get(android::CameraParameters::KEY_EXPOSURE_COMPENSATION);
+    if (ev) params.set(android::CameraParameters::KEY_EXPOSURE_COMPENSATION,
+                       (int)lround(atoi(ev) * 6 / 10.0));
 
     android::String8 strParams = params.flatten();
 

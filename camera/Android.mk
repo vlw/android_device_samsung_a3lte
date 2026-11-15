@@ -127,3 +127,10 @@ LOCAL_SRC_FILES := tests/RawCaptureTest.cpp
 LOCAL_SHARED_LIBRARIES := libhardware libcamera_client libutils
 LOCAL_PROPRIETARY_MODULE := true
 include $(BUILD_EXECUTABLE)
+
+# Explicit Camera2 control check for the camera3 adapter; never installed.
+include $(CLEAR_VARS)
+LOCAL_MODULE := a3_camera3_control_test
+LOCAL_SRC_FILES := tests/Camera3ControlTest.cpp
+LOCAL_SHARED_LIBRARIES := libcamera2ndk libmediandk libnativewindow libbinder_ndk
+include $(BUILD_EXECUTABLE)
