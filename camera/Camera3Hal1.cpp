@@ -157,7 +157,7 @@ camera_metadata_t *buildStaticInfo(const CameraSpec &S) {
     // Lineage Camera only offers the stock HDR scene on LEGACY devices, so the
     // level is selectable; the camera3 implementation is the same either way.
     char level[PROPERTY_VALUE_MAX];
-    property_get("persist.vendor.camera.hal3.level", level, "limited");
+    property_get("persist.vendor.camera.hal3.level", level, "legacy");
     u8(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, {!strcmp(level, "legacy")
         ? (uint8_t)ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
         : (uint8_t)ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED});
