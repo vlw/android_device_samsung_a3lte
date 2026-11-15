@@ -14,6 +14,8 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <utility>
+#include <vector>
 
 static std::mutex gLock;
 static double gY, gU, gV;
@@ -55,6 +57,164 @@ static void noopDev(void *, ACameraDevice *) {}
 static void errDev(void *, ACameraDevice *, int e) { printf("device error %d\n", e); }
 static void noopSess(void *, ACameraCaptureSession *) {}
 
+
+static std::atomic<int> gStillCount{0};
+static double gStillLuma = -1;
+static int gStillBytes = 0, gStillW = 0, gStillH = 0;
+static bool gStillJpegOk = false;
+
+static void onStill(void *, AImageReader *reader) {
+    AImage *img = nullptr;
+    if (AImageReader_acquireNextImage(reader, &img) != AMEDIA_OK || !img) return;
+    int32_t fmt = 0, w = 0, h = 0;
+    AImage_getFormat(img, &fmt); AImage_getWidth(img, &w); AImage_getHeight(img, &h);
+    uint8_t *d; int len;
+    AImage_getPlaneData(img, 0, &d, &len);
+    std::lock_guard<std::mutex> l(gLock);
+    gStillW = w; gStillH = h; gStillBytes = len;
+    if (fmt == AIMAGE_FORMAT_JPEG) {
+        gStillJpegOk = len > 1000 && d[0] == 0xFF && d[1] == 0xD8;
+    } else {
+        int ys; AImage_getPlaneRowStride(img, 0, &ys);
+        double sum = 0; int n = 0;
+        for (int r = 0; r < h; r += 16) for (int c = 0; c < w; c += 16) { sum += d[r * ys + c]; n++; }
+        gStillLuma = sum / n;
+    }
+    gStillCount++;
+    AImage_delete(img);
+}
+
+static std::pair<int, int> largest(ACameraMetadata *chars, int32_t format) {
+    ACameraMetadata_const_entry e;
+    ACameraMetadata_getConstEntry(chars, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, &e);
+    std::pair<int, int> best{0, 0};
+    for (uint32_t i = 0; i + 3 < e.count; i += 4)
+        if (e.data.i32[i] == format && e.data.i32[i + 3] == 0 &&
+            (int64_t)e.data.i32[i + 1] * e.data.i32[i + 2] > (int64_t)best.first * best.second)
+            best = {e.data.i32[i + 1], e.data.i32[i + 2]};
+    return best;
+}
+
+struct Session {
+    ACameraDevice *dev = nullptr;
+    ACameraCaptureSession *sess = nullptr;
+    ACaptureSessionOutputContainer *outs = nullptr;
+};
+
+static ANativeWindow *makeReader(int w, int h, int fmt, int n, AImageReader_ImageCallback cb, AImageReader **r) {
+    AImageReader_new(w, h, fmt, n, r);
+    AImageReader_ImageListener *il = new AImageReader_ImageListener{nullptr, cb};
+    AImageReader_setImageListener(*r, il);
+    ANativeWindow *win = nullptr;
+    AImageReader_getWindow(*r, &win);
+    return win;
+}
+
+static int openSession(ACameraManager *mgr, const char *id, std::vector<ANativeWindow *> wins, Session &s) {
+    static ACameraDevice_StateCallbacks dcb{nullptr, noopDev, errDev};
+    if (ACameraManager_openCamera(mgr, id, &dcb, &s.dev) != ACAMERA_OK) return -1;
+    ACaptureSessionOutputContainer_create(&s.outs);
+    for (auto *w : wins) {
+        ACaptureSessionOutput *o; ACaptureSessionOutput_create(w, &o);
+        ACaptureSessionOutputContainer_add(s.outs, o);
+    }
+    static ACameraCaptureSession_stateCallbacks scb{nullptr, noopSess, noopSess, noopSess};
+    return ACameraDevice_createCaptureSession(s.dev, s.outs, &scb, &s.sess) == ACAMERA_OK ? 0 : -2;
+}
+
+static ACaptureRequest *makeRequest(ACameraDevice *dev, ACameraDevice_request_template t, std::vector<ANativeWindow *> wins) {
+    ACaptureRequest *r; ACameraDevice_createCaptureRequest(dev, t, &r);
+    for (auto *w : wins) { ACameraOutputTarget *tg; ACameraOutputTarget_create(w, &tg); ACaptureRequest_addTarget(r, tg); }
+    return r;
+}
+
+static int stillTest(ACameraManager *mgr, const char *id, ACameraMetadata *chars, bool flash) {
+    int fails = 0;
+    for (int32_t fmt : {AIMAGE_FORMAT_JPEG, AIMAGE_FORMAT_YUV_420_888}) {
+        auto sz = largest(chars, fmt);
+        AImageReader *pr, *sr;
+        ANativeWindow *pw = makeReader(640, 480, AIMAGE_FORMAT_YUV_420_888, 8, onImage, &pr);
+        ANativeWindow *sw = makeReader(sz.first, sz.second, fmt, 2, onStill, &sr);
+        Session s;
+        if (openSession(mgr, id, {pw, sw}, s)) { printf("still: session failed\n"); return 1; }
+        ACaptureRequest *prev = makeRequest(s.dev, TEMPLATE_PREVIEW, {pw});
+        if (flash) { uint8_t m = ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH; ACaptureRequest_setEntry_u8(prev, ACAMERA_CONTROL_AE_MODE, 1, &m); }
+        ACameraCaptureSession_setRepeatingRequest(s.sess, nullptr, 1, &prev, nullptr);
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        if (flash) {
+            ACaptureRequest *pre = makeRequest(s.dev, TEMPLATE_PREVIEW, {pw});
+            uint8_t m = ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH, t = ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER_START;
+            ACaptureRequest_setEntry_u8(pre, ACAMERA_CONTROL_AE_MODE, 1, &m);
+            ACaptureRequest_setEntry_u8(pre, ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER, 1, &t);
+            ACameraCaptureSession_capture(s.sess, nullptr, 1, &pre, nullptr);
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        }
+        ACaptureRequest *cap = makeRequest(s.dev, TEMPLATE_STILL_CAPTURE, {sw});
+        if (flash) { uint8_t m = ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH; ACaptureRequest_setEntry_u8(cap, ACAMERA_CONTROL_AE_MODE, 1, &m); }
+        int before = gStillCount;
+        gStillJpegOk = false; gStillLuma = -1;
+        ACameraCaptureSession_capture(s.sess, nullptr, 1, &cap, nullptr);
+        for (int i = 0; i < 80 && gStillCount == before; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        bool ok = gStillCount > before && gStillW == sz.first && gStillH == sz.second &&
+                  (fmt == AIMAGE_FORMAT_JPEG ? gStillJpegOk : gStillLuma > 5);
+        printf("still %s%s %dx%d: %s (got %dx%d, %d bytes, luma %.1f)\n", fmt == AIMAGE_FORMAT_JPEG ? "JPEG" : "YUV",
+               flash ? "+flash" : "", sz.first, sz.second, ok ? "OK" : "FAIL", gStillW, gStillH, gStillBytes, gStillLuma);
+        if (!ok) fails++;
+        // preview must keep running after the capture
+        { std::lock_guard<std::mutex> l(gLock); gFrames = 0; }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        { std::lock_guard<std::mutex> l(gLock); printf("  preview after capture: %d frames/s\n", gFrames); if (gFrames < 5) fails++; }
+        ACameraCaptureSession_stopRepeating(s.sess);
+        ACameraCaptureSession_close(s.sess);
+        ACameraDevice_close(s.dev);
+        AImageReader_delete(pr); AImageReader_delete(sr);
+    }
+    return fails;
+}
+
+static int fpsTest(ACameraManager *mgr, const char *id) {
+    AImageReader *r;
+    ANativeWindow *w = makeReader(1920, 1080, AIMAGE_FORMAT_YUV_420_888, 8, onImage, &r);
+    AImageReader *pr;
+    ANativeWindow *pw = makeReader(640, 480, AIMAGE_FORMAT_YUV_420_888, 8, onImage, &pr);
+    Session s;
+    if (openSession(mgr, id, {w, pw}, s)) { printf("fps: session failed\n"); return 1; }
+    ACaptureRequest *req = makeRequest(s.dev, TEMPLATE_RECORD, {w, pw});
+    ACameraCaptureSession_setRepeatingRequest(s.sess, nullptr, 1, &req, nullptr);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    { std::lock_guard<std::mutex> l(gLock); gFrames = 0; }
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    int frames; { std::lock_guard<std::mutex> l(gLock); frames = gFrames; }
+    // both readers count; report per stream
+    printf("record template 1080p+preview: %.1f fps per stream\n", frames / 2 / 5.0);
+    ACameraCaptureSession_stopRepeating(s.sess);
+    ACameraCaptureSession_close(s.sess);
+    ACameraDevice_close(s.dev);
+    AImageReader_delete(r); AImageReader_delete(pr);
+    return frames / 10.0 < 20;
+}
+
+static int reopenTest(ACameraManager *mgr, const char *id) {
+    int fails = 0;
+    for (int i = 0; i < 5; i++) {
+        AImageReader *r;
+        ANativeWindow *w = makeReader(1280, 720, AIMAGE_FORMAT_YUV_420_888, 8, onImage, &r);
+        Session s;
+        if (openSession(mgr, id, {w}, s)) { printf("reopen %d: session failed\n", i); fails++; continue; }
+        ACaptureRequest *req = makeRequest(s.dev, TEMPLATE_PREVIEW, {w});
+        { std::lock_guard<std::mutex> l(gLock); gFrames = 0; }
+        ACameraCaptureSession_setRepeatingRequest(s.sess, nullptr, 1, &req, nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        int frames; { std::lock_guard<std::mutex> l(gLock); frames = gFrames; }
+        printf("reopen %d: %d frames\n", i, frames);
+        if (frames < 5) fails++;
+        ACameraCaptureSession_close(s.sess);  // close without stopRepeating: flush path
+        ACameraDevice_close(s.dev);
+        AImageReader_delete(r);
+    }
+    return fails;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     ABinderProcess_startThreadPool();  // serves the ImageReader BufferQueue
@@ -65,6 +225,17 @@ int main(int argc, char **argv) {
     ACameraMetadata_const_entry lvl;
     ACameraMetadata_getConstEntry(chars, ACAMERA_INFO_SUPPORTED_HARDWARE_LEVEL, &lvl);
     printf("hardware level %d\n", lvl.data.u8[0]);
+    const char *mode = argc > 2 ? argv[2] : "controls";
+    if (strcmp(mode, "controls")) {
+        int fails = 0;
+        if (!strcmp(mode, "still")) fails = stillTest(mgr, id, chars, argc > 3 && !strcmp(argv[3], "flash"));
+        else if (!strcmp(mode, "fps")) fails = fpsTest(mgr, id);
+        else if (!strcmp(mode, "reopen")) fails = reopenTest(mgr, id);
+        printf("%s: %s\n", mode, fails ? "FAIL" : "PASS");
+        ACameraMetadata_free(chars);
+        ACameraManager_delete(mgr);
+        return fails ? 1 : 0;
+    }
 
     ACameraDevice_StateCallbacks dcb{nullptr, noopDev, errDev};
     ACameraDevice *dev = nullptr;

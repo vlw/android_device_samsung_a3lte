@@ -14,6 +14,7 @@
 #include <log/log.h>
 #include <sync/sync.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <ui/GraphicBuffer.h>
 #include <ui/GraphicBufferMapper.h>
 #include <utils/Timers.h>
@@ -38,14 +39,31 @@ using android::sp;
 namespace a3cam {
 namespace {
 
-// SM-A300F rear IMX219 module, from the stock Camera1 capability strings.
-constexpr int32_t kActiveW = 3264, kActiveH = 2448;
-const std::vector<std::pair<int32_t, int32_t>> kPreviewSizes = {
-    {1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {960, 540}, {800, 480},
-    {720, 540}, {720, 480}, {640, 480}, {352, 288}, {320, 240}, {176, 144}};
-const std::vector<std::pair<int32_t, int32_t>> kPictureSizes = {
-    {3264, 2448}, {3264, 1836}, {2560, 1920}, {2560, 1440}, {2048, 1536}, {2048, 1152},
-    {1920, 1080}, {1600, 1200}, {1280, 960}, {1280, 720}, {640, 480}, {320, 240}};
+using Sizes = std::vector<std::pair<int32_t, int32_t>>;
+
+// Per-camera facts, from the stock Camera1 capability strings.
+struct CameraSpec {
+    uint8_t facing;
+    int32_t orientation;
+    int32_t activeW, activeH;
+    float physW, physH;  // mm, 1.12 um pixels
+    float focal, aperture, minFocus;
+    bool af, flash;
+    Sizes preview, picture;
+};
+const CameraSpec kRear = {
+    ANDROID_LENS_FACING_BACK, 90, 3264, 2448, 3.68f, 2.76f, 3.30f, 2.4f, 10.0f, true, true,
+    {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {960, 540}, {800, 480},
+     {720, 540}, {720, 480}, {640, 480}, {352, 288}, {320, 240}, {176, 144}},
+    {{3264, 2448}, {3264, 1836}, {2560, 1920}, {2560, 1440}, {2048, 1536}, {2048, 1152},
+     {1920, 1080}, {1600, 1200}, {1280, 960}, {1280, 720}, {640, 480}, {320, 240}}};
+const CameraSpec kFront = {
+    ANDROID_LENS_FACING_FRONT, 270, 2576, 1932, 2.89f, 2.16f, 1.92f, 2.2f, 0.0f, false, false,
+    {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {720, 720}, {720, 480},
+     {640, 480}, {352, 288}, {320, 240}, {176, 144}},
+    {{2576, 1932}, {2560, 1920}, {1920, 1920}, {2560, 1440}, {2048, 1536}, {2048, 1152},
+     {1920, 1080}, {1440, 1080}, {1280, 960}, {1280, 720}, {1024, 768}, {640, 480}, {320, 240}}};
+const CameraSpec &specFor(int id) { return id == 0 ? kRear : kFront; }
 const int32_t kFpsRanges[] = {15, 30, 30, 30, 7, 30, 24, 24};
 constexpr int64_t kFrame30 = 33333333LL;
 constexpr int64_t kJpegStall = 300000000LL;
@@ -53,8 +71,8 @@ constexpr int32_t kJpegMax = 6 * 1024 * 1024;
 constexpr uint32_t kPipelineDepth = 4;
 constexpr float kMaxZoom = 4.0f;
 
-bool isPreviewSize(int w, int h) {
-    for (auto [pw, ph] : kPreviewSizes) if (pw == w && ph == h) return true;
+bool isPreviewSize(const CameraSpec &S, int w, int h) {
+    for (auto [pw, ph] : S.preview) if (pw == w && ph == h) return true;
     return false;
 }
 
@@ -117,38 +135,38 @@ std::vector<uint8_t> values(const NameMap (&map)[N]) {
     return v;
 }
 
-camera_metadata_t *buildStaticInfo() {
+camera_metadata_t *buildStaticInfo(const CameraSpec &S) {
     CameraMetadata m;
     auto u8 = [&](uint32_t tag, std::vector<uint8_t> v) { m.update(tag, v.data(), v.size()); };
     auto i32 = [&](uint32_t tag, std::vector<int32_t> v) { m.update(tag, v.data(), v.size()); };
     auto i64 = [&](uint32_t tag, std::vector<int64_t> v) { m.update(tag, v.data(), v.size()); };
     auto f = [&](uint32_t tag, std::vector<float> v) { m.update(tag, v.data(), v.size()); };
 
-    u8(ANDROID_LENS_FACING, {ANDROID_LENS_FACING_BACK});
-    i32(ANDROID_SENSOR_ORIENTATION, {90});
+    u8(ANDROID_LENS_FACING, {S.facing});
+    i32(ANDROID_SENSOR_ORIENTATION, {S.orientation});
     u8(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, {ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED});
     u8(ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
        {ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE});
 
-    i32(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, {0, 0, kActiveW, kActiveH});
-    i32(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, {0, 0, kActiveW, kActiveH});
-    i32(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, {kActiveW, kActiveH});
-    f(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, {3.68f, 2.76f});  // 1.12 um pixels
+    i32(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, {0, 0, S.activeW, S.activeH});
+    i32(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, {0, 0, S.activeW, S.activeH});
+    i32(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, {S.activeW, S.activeH});
+    f(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, {S.physW, S.physH});
     u8(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, {ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN});
     i64(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, {142857142LL});
     i32(ANDROID_SENSOR_AVAILABLE_TEST_PATTERN_MODES, {ANDROID_SENSOR_TEST_PATTERN_MODE_OFF});
 
     std::vector<int32_t> configs;
     std::vector<int64_t> minDur, stall;
-    for (auto [w, h] : kPreviewSizes) {
+    for (auto [w, h] : S.preview) {
         for (int32_t fmt : {HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, HAL_PIXEL_FORMAT_YCbCr_420_888}) {
             configs.insert(configs.end(), {fmt, w, h, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT});
             minDur.insert(minDur.end(), {fmt, w, h, kFrame30});
             stall.insert(stall.end(), {fmt, w, h, 0});
         }
     }
-    for (auto [w, h] : kPictureSizes) {
-        if (!isPreviewSize(w, h)) {
+    for (auto [w, h] : S.picture) {
+        if (!isPreviewSize(S, w, h)) {
             // Full-resolution YUV comes from a raw NV21 snapshot.
             configs.insert(configs.end(), {HAL_PIXEL_FORMAT_YCbCr_420_888, w, h, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT});
             minDur.insert(minDur.end(), {HAL_PIXEL_FORMAT_YCbCr_420_888, w, h, kJpegStall});
@@ -165,8 +183,11 @@ camera_metadata_t *buildStaticInfo() {
     u8(ANDROID_SCALER_CROPPING_TYPE, {ANDROID_SCALER_CROPPING_TYPE_CENTER_ONLY});
 
     u8(ANDROID_CONTROL_AVAILABLE_MODES, {ANDROID_CONTROL_MODE_AUTO, ANDROID_CONTROL_MODE_USE_SCENE_MODE});
-    u8(ANDROID_CONTROL_AE_AVAILABLE_MODES, {ANDROID_CONTROL_AE_MODE_ON,
-       ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH, ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH});
+    if (S.flash)
+        u8(ANDROID_CONTROL_AE_AVAILABLE_MODES, {ANDROID_CONTROL_AE_MODE_ON,
+           ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH, ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH});
+    else
+        u8(ANDROID_CONTROL_AE_AVAILABLE_MODES, {ANDROID_CONTROL_AE_MODE_ON});
     i32(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
         std::vector<int32_t>(std::begin(kFpsRanges), std::end(kFpsRanges)));
     i32(ANDROID_CONTROL_AE_COMPENSATION_RANGE, {-20, 20});
@@ -174,7 +195,8 @@ camera_metadata_t *buildStaticInfo() {
     m.update(ANDROID_CONTROL_AE_COMPENSATION_STEP, &step, 1);
     u8(ANDROID_CONTROL_AE_LOCK_AVAILABLE, {ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE});
     u8(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, values(kAntibanding));
-    u8(ANDROID_CONTROL_AF_AVAILABLE_MODES, values(kAfModes));
+    if (S.af) u8(ANDROID_CONTROL_AF_AVAILABLE_MODES, values(kAfModes));
+    else u8(ANDROID_CONTROL_AF_AVAILABLE_MODES, {ANDROID_CONTROL_AF_MODE_OFF});
     u8(ANDROID_CONTROL_AWB_AVAILABLE_MODES, values(kAwbModes));
     u8(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, {ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE});
     u8(ANDROID_CONTROL_AVAILABLE_EFFECTS, values(kEffects));
@@ -182,17 +204,19 @@ camera_metadata_t *buildStaticInfo() {
     std::vector<uint8_t> overrides;
     for (size_t i = 0; i < std::size(kScenes); i++)
         overrides.insert(overrides.end(), {ANDROID_CONTROL_AE_MODE_ON, ANDROID_CONTROL_AWB_MODE_AUTO,
-                                           ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE});
+                                           S.af ? (uint8_t)ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                                : (uint8_t)ANDROID_CONTROL_AF_MODE_OFF});
     u8(ANDROID_CONTROL_SCENE_MODE_OVERRIDES, overrides);
     u8(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, {ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF});
-    i32(ANDROID_CONTROL_MAX_REGIONS, {1, 0, 1});  // AE, AWB, AF
+    i32(ANDROID_CONTROL_MAX_REGIONS, {1, 0, S.af ? 1 : 0});  // AE, AWB, AF
 
-    u8(ANDROID_FLASH_INFO_AVAILABLE, {ANDROID_FLASH_INFO_AVAILABLE_TRUE});
-    f(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, {3.30f});
-    f(ANDROID_LENS_INFO_AVAILABLE_APERTURES, {2.4f});
+    u8(ANDROID_FLASH_INFO_AVAILABLE, {S.flash ? (uint8_t)ANDROID_FLASH_INFO_AVAILABLE_TRUE
+                                              : (uint8_t)ANDROID_FLASH_INFO_AVAILABLE_FALSE});
+    f(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, {S.focal});
+    f(ANDROID_LENS_INFO_AVAILABLE_APERTURES, {S.aperture});
     f(ANDROID_LENS_INFO_AVAILABLE_FILTER_DENSITIES, {0.0f});
     u8(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, {ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF});
-    f(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, {10.0f});
+    f(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, {S.minFocus});
     f(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, {0.0f});
     u8(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION, {ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED});
     i32(ANDROID_LENS_INFO_SHADING_MAP_SIZE, {1, 1});
@@ -308,6 +332,7 @@ struct Device {
     camera3_device_t base{};
     camera3_device_ops_t ops{};
     camera_device_t *hal1 = nullptr;
+    const CameraSpec *spec = &kRear;
     const camera3_callback_ops_t *cb = nullptr;
     PreviewWindow window;
 
@@ -629,7 +654,7 @@ int Device::configure(camera3_stream_configuration_t *list) {
         if (isBlob(s)) {
             jw = s->width; jh = s->height;
             s->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
-        } else if (!isPreviewSize(s->width, s->height)) {
+        } else if (!isPreviewSize(*spec, s->width, s->height)) {
             jw = s->width; jh = s->height;  // full-size YUV snapshot
             s->usage |= GRALLOC_USAGE_HW_CAMERA_WRITE | GRALLOC_USAGE_SW_WRITE_OFTEN;
         } else {
@@ -646,12 +671,13 @@ int Device::configure(camera3_stream_configuration_t *list) {
     // The HAL1 preview runs at the largest supported preview size covering
     // the largest processed stream; smaller streams are scaled from it.
     if (!pw) { pw = 1280; ph = 720; }
-    auto fit = std::find_if(kPreviewSizes.rbegin(), kPreviewSizes.rend(), [&](auto &s) {
+    const Sizes &sizes = spec->preview;
+    auto fit = std::find_if(sizes.rbegin(), sizes.rend(), [&](auto &s) {
         return s.first >= pw && s.second >= ph; });
-    if (fit == kPreviewSizes.rend()) fit = kPreviewSizes.rend() - 1;
+    if (fit == sizes.rend()) fit = sizes.rend() - 1;
     previewW = fit->first; previewH = fit->second;
-    pictureW = jw ? jw : kPictureSizes[0].first;
-    pictureH = jh ? jh : kPictureSizes[0].second;
+    pictureW = jw ? jw : spec->picture[0].first;
+    pictureH = jh ? jh : spec->picture[0].second;
     params.setPreviewSize(previewW, previewH);
     params.setPictureSize(pictureW, pictureH);
     params.set("zsl", "on");  // keep preview alive across take_picture
@@ -673,14 +699,16 @@ const camera_metadata_t *Device::defaults(int type) {
     auto u8 = [&](uint32_t tag, uint8_t v) { t.update(tag, &v, 1); };
     auto i32 = [&](uint32_t tag, std::vector<int32_t> v) { t.update(tag, v.data(), v.size()); };
     uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
-    uint8_t af = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+    uint8_t af = spec->af ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE : ANDROID_CONTROL_AF_MODE_OFF;
     std::vector<int32_t> fps = {15, 30};
     switch (type) {
         case CAMERA3_TEMPLATE_STILL_CAPTURE: intent = ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE; break;
         case CAMERA3_TEMPLATE_VIDEO_RECORD: intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD;
-            af = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO; fps = {30, 30}; break;
+            if (spec->af) af = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+            fps = {30, 30}; break;
         case CAMERA3_TEMPLATE_VIDEO_SNAPSHOT: intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT;
-            af = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO; fps = {30, 30}; break;
+            if (spec->af) af = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+            fps = {30, 30}; break;
         case CAMERA3_TEMPLATE_ZERO_SHUTTER_LAG: intent = ANDROID_CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG; break;
         default: break;
     }
@@ -706,13 +734,13 @@ const camera_metadata_t *Device::defaults(int type) {
     u8(ANDROID_JPEG_THUMBNAIL_QUALITY, 90);
     i32(ANDROID_JPEG_THUMBNAIL_SIZE, {320, 240});
     i32(ANDROID_JPEG_ORIENTATION, {0});
-    i32(ANDROID_SCALER_CROP_REGION, {0, 0, kActiveW, kActiveH});
+    i32(ANDROID_SCALER_CROP_REGION, {0, 0, spec->activeW, spec->activeH});
     u8(ANDROID_STATISTICS_FACE_DETECT_MODE, ANDROID_STATISTICS_FACE_DETECT_MODE_OFF);
     u8(ANDROID_NOISE_REDUCTION_MODE, ANDROID_NOISE_REDUCTION_MODE_FAST);
     u8(ANDROID_EDGE_MODE, ANDROID_EDGE_MODE_FAST);
     u8(ANDROID_COLOR_CORRECTION_ABERRATION_MODE, ANDROID_COLOR_CORRECTION_ABERRATION_MODE_FAST);
     u8(ANDROID_LENS_OPTICAL_STABILIZATION_MODE, ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF);
-    float fl = 3.30f, ap = 2.4f;
+    float fl = spec->focal, ap = spec->aperture;
     t.update(ANDROID_LENS_FOCAL_LENGTH, &fl, 1);
     t.update(ANDROID_LENS_APERTURE, &ap, 1);
     templates[type] = t;
@@ -743,8 +771,9 @@ void Device::applySettings(const CameraMetadata &s, bool *wantPicture) {
     const char *sceneName = controlMode == ANDROID_CONTROL_MODE_USE_SCENE_MODE ? lookup(kScenes, scene) : nullptr;
     p.set(CameraParameters::KEY_SCENE_MODE, sceneName ? sceneName : CameraParameters::SCENE_MODE_AUTO);
 
-    if (const char *n = lookup(kAfModes, u8(ANDROID_CONTROL_AF_MODE, ANDROID_CONTROL_AF_MODE_AUTO)))
-        p.set(CameraParameters::KEY_FOCUS_MODE, n);
+    if (spec->af)
+        if (const char *n = lookup(kAfModes, u8(ANDROID_CONTROL_AF_MODE, ANDROID_CONTROL_AF_MODE_AUTO)))
+            p.set(CameraParameters::KEY_FOCUS_MODE, n);
     if (const char *n = lookup(kAwbModes, u8(ANDROID_CONTROL_AWB_MODE, ANDROID_CONTROL_AWB_MODE_AUTO)))
         p.set(CameraParameters::KEY_WHITE_BALANCE, n);
     if (const char *n = lookup(kEffects, u8(ANDROID_CONTROL_EFFECT_MODE, ANDROID_CONTROL_EFFECT_MODE_OFF)))
@@ -771,14 +800,14 @@ void Device::applySettings(const CameraMetadata &s, bool *wantPicture) {
     if (aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH) flashName = CameraParameters::FLASH_MODE_AUTO;
     else if (aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH) flashName = CameraParameters::FLASH_MODE_ON;
     else if (flash == ANDROID_FLASH_MODE_TORCH) flashName = CameraParameters::FLASH_MODE_TORCH;
-    p.set(CameraParameters::KEY_FLASH_MODE, flashName);
+    if (spec->flash) p.set(CameraParameters::KEY_FLASH_MODE, flashName);
 
-    int32_t crop[4] = {0, 0, kActiveW, kActiveH};
+    int32_t crop[4] = {0, 0, spec->activeW, spec->activeH};
     e = s.find(ANDROID_SCALER_CROP_REGION);
     if (e.count == 4 && e.data.i32[2] > 0 && e.data.i32[3] > 0) memcpy(crop, e.data.i32, sizeof(crop));
     const char *ratios = params.get(CameraParameters::KEY_ZOOM_RATIOS);
     if (ratios) {
-        float want = std::min((float)kActiveW / crop[2], (float)kActiveH / crop[3]) * 100.0f;
+        float want = std::min((float)spec->activeW / crop[2], (float)spec->activeH / crop[3]) * 100.0f;
         int idx = 0, i = 0;
         for (const char *c = ratios; *c; i++) {
             if (atoi(c) <= want + 0.5f) idx = i;
@@ -832,7 +861,8 @@ void Device::applySettings(const CameraMetadata &s, bool *wantPicture) {
 
     // Triggers. State changes before the HAL1 call so a fast focus callback
     // cannot be overwritten.
-    uint8_t afTrigger = u8(ANDROID_CONTROL_AF_TRIGGER, ANDROID_CONTROL_AF_TRIGGER_IDLE);
+    uint8_t afTrigger = spec->af ? u8(ANDROID_CONTROL_AF_TRIGGER, ANDROID_CONTROL_AF_TRIGGER_IDLE)
+                                 : (uint8_t)ANDROID_CONTROL_AF_TRIGGER_IDLE;
     {
         std::lock_guard<std::mutex> l(lock);
         awbLocked = u8(ANDROID_CONTROL_AWB_LOCK, 0) == ANDROID_CONTROL_AWB_LOCK_ON;
@@ -850,7 +880,6 @@ void Device::applySettings(const CameraMetadata &s, bool *wantPicture) {
 }
 
 int Device::process(camera3_capture_request_t *req) {
-    if (req && req->frame_number < 3) ALOGI("DBG process %u bufs %u settings %p", req->frame_number, req->num_output_buffers, req->settings);
     if (!req || !req->num_output_buffers) return -EINVAL;
     std::unique_lock<std::mutex> h(halLock);
     if (req->settings) last = req->settings;
@@ -860,7 +889,7 @@ int Device::process(camera3_capture_request_t *req) {
     r->settings = last;
     for (uint32_t i = 0; i < req->num_output_buffers; i++) {
         const camera3_stream_buffer_t &b = req->output_buffers[i];
-        bool still = isBlob(b.stream) || !isPreviewSize(b.stream->width, b.stream->height);
+        bool still = isBlob(b.stream) || !isPreviewSize(*spec, b.stream->width, b.stream->height);
         if (still && !isBlob(b.stream)) r->yuvStill = true;
         (still ? r->blobBuffers : r->previewBuffers).push_back(b);
     }
@@ -873,13 +902,9 @@ int Device::process(camera3_capture_request_t *req) {
     }
     h.unlock();
     std::unique_lock<std::mutex> l(lock);
-    if (r->previewBuffers.empty()) {
-        // Still-only request: it completes with the JPEG.
-        capturing.push_back(r);
-        if (!pictureInFlight) { pictureInFlight = true; post([this] { takePicture(); }); }
-    } else {
-        pending.push_back(r);
-    }
+    // Every request takes the next preview frame in order for its shutter and
+    // result metadata; still buffers are completed later by the capture.
+    pending.push_back(r);
     // Throttle the framework to the pipeline depth.
     cv.wait_for(l, std::chrono::seconds(2), [&] { return pending.size() <= kPipelineDepth || flushing; });
     return 0;
@@ -1072,7 +1097,14 @@ void Device::onJpeg(const camera_memory_t *mem, int32_t msg) {
         }
         waitFence(b);
         void *out = nullptr;
-        uint32_t size = b.stream->width;  // BLOB buffers are 1-D, width = byte size
+        // The framework sizes BLOB buffers itself; read the real size from the
+        // dma-buf behind the handle.
+        uint32_t size = 0;
+        if ((*b.buffer)->numFds > 0) {
+            off_t end = lseek((*b.buffer)->data[0], 0, SEEK_END);
+            if (end > 0) size = (uint32_t)end;
+        }
+        if (!size) size = kJpegMax;
         int status = CAMERA3_BUFFER_STATUS_ERROR;
         if (mem && mem->data && mapper.lock(*b.buffer, GRALLOC_USAGE_SW_WRITE_OFTEN,
                                             android::Rect((int)size, 1), &out) == android::OK) {
@@ -1161,16 +1193,18 @@ int opsClose(hw_device_t *d) { delete reinterpret_cast<Device *>(d); return 0; }
 }  // namespace
 
 bool hal3Enabled(int camera_id) {
-    return camera_id == 0 && property_get_bool("persist.vendor.camera.hal3", false);
+    return (camera_id == 0 || camera_id == 1) && property_get_bool("persist.vendor.camera.hal3", true);
 }
 
-const camera_metadata_t *rearStaticInfo() {
-    static camera_metadata_t *info = buildStaticInfo();
-    return info;
+const camera_metadata_t *staticInfo(int camera_id) {
+    static camera_metadata_t *rear = buildStaticInfo(kRear);
+    static camera_metadata_t *front = buildStaticInfo(kFront);
+    return camera_id == 0 ? rear : front;
 }
 
 int openCamera3(const hw_module_t *module, int camera_id, Hal1OpenFn open, hw_device_t **device) {
     auto d = std::make_unique<Device>();
+    d->spec = &specFor(camera_id);
     int rc = open(module, camera_id, &d->hal1);
     if (rc) return rc;
     d->base.common.tag = HARDWARE_DEVICE_TAG;

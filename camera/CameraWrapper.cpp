@@ -816,8 +816,9 @@ static int camera_device_open(const hw_module_t *module, const char *name,
         hw_device_t **device)
 {
     android::Mutex::Autolock lock(gCameraWrapperLock);
-    if (name && device && !strcmp(name, "0") && a3cam::hal3Enabled(0))
-        return a3cam::openCamera3(module, 0, camera_hal1_open, device);
+    int id = name ? atoi(name) : -1;
+    if (device && (id == 0 || id == 1) && a3cam::hal3Enabled(id))
+        return a3cam::openCamera3(module, id, camera_hal1_open, device);
     return camera_device_open_locked(module, name, device);
 }
 
@@ -845,7 +846,7 @@ static int camera_get_camera_info(int camera_id, struct camera_info *info)
     info->resource_cost = 100;
     if (a3cam::hal3Enabled(camera_id)) {
         info->device_version = CAMERA_DEVICE_API_VERSION_3_4;
-        info->static_camera_characteristics = a3cam::rearStaticInfo();
+        info->static_camera_characteristics = a3cam::staticInfo(camera_id);
     }
     return 0;
 }
